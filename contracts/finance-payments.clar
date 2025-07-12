@@ -7,12 +7,25 @@
 (define-constant err-payment-failed (err u105))
 (define-constant err-no-recipients (err u106))
 (define-constant err-duplicate-recipient (err u107))
+(define-constant err-schedule-not-found (err u108))
+(define-constant err-invalid-interval (err u109))
+(define-constant err-schedule-not-ready (err u110))
 
 (define-map recipients principal uint)
 (define-data-var total-percentage uint u0)
 (define-data-var recipient-count uint u0)
 (define-data-var total-received uint u0)
 (define-data-var total-distributed uint u0)
+(define-data-var schedule-counter uint u0)
+
+(define-map payment-schedules uint {
+  recipient: principal,
+  amount: uint,
+  interval-blocks: uint,
+  last-payment: uint,
+  next-payment: uint,
+  active: bool
+})
 
 (define-read-only (get-contract-owner)
   contract-owner
@@ -56,6 +69,17 @@
     recipient-count: (var-get recipient-count),
     contract-balance: (stx-get-balance (as-contract tx-sender))
   }
+)
+
+(define-read-only (get-schedule (schedule-id uint))
+  (map-get? payment-schedules schedule-id)
+)
+
+(define-read-only (is-schedule-ready (schedule-id uint))
+  (match (map-get? payment-schedules schedule-id)
+    schedule (>= stacks-block-height (get next-payment schedule))
+    false
+  )
 )
 
 (define-public (add-recipient (recipient principal) (percentage uint))
@@ -203,5 +227,79 @@
         )
       )
     u0
+  )
+)
+
+(define-public (create-payment-schedule (recipient principal) (amount uint) (interval-blocks uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> amount u0) err-insufficient-funds)
+    (asserts! (> interval-blocks u0) err-invalid-interval)
+    
+    (let ((schedule-id (+ (var-get schedule-counter) u1)))
+      (map-set payment-schedules schedule-id {
+        recipient: recipient,
+        amount: amount,
+        interval-blocks: interval-blocks,
+        last-payment: u0,
+        next-payment: (+ stacks-block-height interval-blocks),
+        active: true
+      })
+      (var-set schedule-counter schedule-id)
+      (ok schedule-id)
+    )
+  )
+)
+
+(define-public (execute-scheduled-payment (schedule-id uint))
+  (match (map-get? payment-schedules schedule-id)
+    schedule 
+      (begin
+        (asserts! (get active schedule) err-schedule-not-found)
+        (asserts! (>= stacks-block-height (get next-payment schedule)) err-schedule-not-ready)
+        (asserts! (<= (get amount schedule) (stx-get-balance (as-contract tx-sender))) err-insufficient-funds)
+        
+        (try! (as-contract (stx-transfer? (get amount schedule) tx-sender (get recipient schedule))))
+        (var-set total-distributed (+ (var-get total-distributed) (get amount schedule)))
+        
+        (map-set payment-schedules schedule-id (merge schedule {
+          last-payment: stacks-block-height,
+          next-payment: (+ stacks-block-height (get interval-blocks schedule))
+        }))
+        
+        (ok (get amount schedule))
+      )
+    err-schedule-not-found
+  )
+)
+
+(define-public (pause-schedule (schedule-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (match (map-get? payment-schedules schedule-id)
+      schedule 
+        (begin
+          (map-set payment-schedules schedule-id (merge schedule { active: false }))
+          (ok true)
+        )
+      err-schedule-not-found
+    )
+  )
+)
+
+(define-public (resume-schedule (schedule-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (match (map-get? payment-schedules schedule-id)
+      schedule 
+        (begin
+          (map-set payment-schedules schedule-id (merge schedule { 
+            active: true,
+            next-payment: (+ stacks-block-height (get interval-blocks schedule))
+          }))
+          (ok true)
+        )
+      err-schedule-not-found
+    )
   )
 )
