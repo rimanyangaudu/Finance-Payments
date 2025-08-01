@@ -17,6 +17,7 @@
 (define-data-var total-received uint u0)
 (define-data-var total-distributed uint u0)
 (define-data-var schedule-counter uint u0)
+(define-data-var transaction-counter uint u0)
 
 (define-map payment-schedules uint {
   recipient: principal,
@@ -25,6 +26,15 @@
   last-payment: uint,
   next-payment: uint,
   active: bool
+})
+
+(define-map payment-history uint {
+  transaction-id: uint,
+  recipient: principal,
+  amount: uint,
+  payment-type: (string-ascii 20),
+  block-height: uint,
+  timestamp: uint
 })
 
 (define-read-only (get-contract-owner)
@@ -79,6 +89,45 @@
   (match (map-get? payment-schedules schedule-id)
     schedule (>= stacks-block-height (get next-payment schedule))
     false
+  )
+)
+
+(define-read-only (get-transaction-history (transaction-id uint))
+  (map-get? payment-history transaction-id)
+)
+
+(define-read-only (get-recipient-payment-count (recipient principal))
+  (get count 
+    (fold count-recipient-payments 
+      (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) 
+      {target: recipient, count: u0})))
+
+(define-read-only (get-total-transaction-count)
+  (var-get transaction-counter)
+)
+
+(define-private (count-recipient-payments (tx-id uint) (acc {target: principal, count: uint}))
+  (match (map-get? payment-history tx-id)
+    payment 
+      (if (is-eq (get recipient payment) (get target acc))
+        {target: (get target acc), count: (+ (get count acc) u1)}
+        acc)
+    acc
+  )
+)
+
+(define-private (record-payment (recipient principal) (amount uint) (payment-type (string-ascii 20)))
+  (let ((tx-id (+ (var-get transaction-counter) u1)))
+    (map-set payment-history tx-id {
+      transaction-id: tx-id,
+      recipient: recipient,
+      amount: amount,
+      payment-type: payment-type,
+      block-height: stacks-block-height,
+      timestamp: stacks-block-height
+    })
+    (var-set transaction-counter tx-id)
+    tx-id
   )
 )
 
@@ -149,6 +198,7 @@
       (asserts! (> share u0) err-insufficient-funds)
       (try! (as-contract (stx-transfer? share tx-sender recipient)))
       (var-set total-distributed (+ (var-get total-distributed) share))
+      (record-payment recipient share "direct")
       (ok share)
     )
   )
@@ -219,6 +269,7 @@
           (match (as-contract (stx-transfer? share tx-sender recipient))
             success (begin
               (var-set total-distributed (+ (var-get total-distributed) share))
+              (record-payment recipient share "batch")
               share
             )
             error u0
@@ -261,6 +312,7 @@
         
         (try! (as-contract (stx-transfer? (get amount schedule) tx-sender (get recipient schedule))))
         (var-set total-distributed (+ (var-get total-distributed) (get amount schedule)))
+        (record-payment (get recipient schedule) (get amount schedule) "scheduled")
         
         (map-set payment-schedules schedule-id (merge schedule {
           last-payment: stacks-block-height,
