@@ -10,6 +10,10 @@
 (define-constant err-schedule-not-found (err u108))
 (define-constant err-invalid-interval (err u109))
 (define-constant err-schedule-not-ready (err u110))
+(define-constant err-daily-limit-exceeded (err u111))
+(define-constant err-recipient-limit-exceeded (err u112))
+(define-constant err-transaction-limit-exceeded (err u113))
+(define-constant err-invalid-limit (err u114))
 
 (define-map recipients principal uint)
 (define-data-var total-percentage uint u0)
@@ -18,6 +22,10 @@
 (define-data-var total-distributed uint u0)
 (define-data-var schedule-counter uint u0)
 (define-data-var transaction-counter uint u0)
+(define-data-var daily-limit uint u0)
+(define-data-var max-transaction-size uint u0)
+(define-data-var current-day-block uint u0)
+(define-data-var daily-spent uint u0)
 
 (define-map payment-schedules uint {
   recipient: principal,
@@ -36,6 +44,8 @@
   block-height: uint,
   timestamp: uint
 })
+
+(define-map recipient-limits principal uint)
 
 (define-read-only (get-contract-owner)
   contract-owner
@@ -116,6 +126,67 @@
   )
 )
 
+(define-read-only (get-daily-limit)
+  (var-get daily-limit)
+)
+
+(define-read-only (get-max-transaction-size)
+  (var-get max-transaction-size)
+)
+
+(define-read-only (get-daily-spent)
+  (var-get daily-spent)
+)
+
+(define-read-only (get-recipient-limit (recipient principal))
+  (default-to u0 (map-get? recipient-limits recipient))
+)
+
+(define-read-only (get-remaining-daily-limit)
+  (if (> (var-get daily-limit) u0)
+    (- (var-get daily-limit) (var-get daily-spent))
+    u0
+  )
+)
+
+(define-private (is-new-day)
+  (let ((blocks-per-day u144))
+    (>= (- stacks-block-height (var-get current-day-block)) blocks-per-day)
+  )
+)
+
+(define-private (reset-daily-spending)
+  (begin
+    (var-set daily-spent u0)
+    (var-set current-day-block stacks-block-height)
+  )
+)
+
+(define-private (validate-payment-limits (recipient principal) (amount uint))
+  (begin
+    (if (is-new-day) (reset-daily-spending) true)
+    
+    (asserts! (or (is-eq (var-get max-transaction-size) u0) 
+                  (<= amount (var-get max-transaction-size))) 
+              err-transaction-limit-exceeded)
+    
+    (asserts! (or (is-eq (var-get daily-limit) u0) 
+                  (<= (+ (var-get daily-spent) amount) (var-get daily-limit))) 
+              err-daily-limit-exceeded)
+    
+    (let ((recipient-limit (get-recipient-limit recipient)))
+      (asserts! (or (is-eq recipient-limit u0) (<= amount recipient-limit)) 
+                err-recipient-limit-exceeded)
+    )
+    
+    (ok true)
+  )
+)
+
+(define-private (record-spending (amount uint))
+  (var-set daily-spent (+ (var-get daily-spent) amount))
+)
+
 (define-private (record-payment (recipient principal) (amount uint) (payment-type (string-ascii 20)))
   (let ((tx-id (+ (var-get transaction-counter) u1)))
     (map-set payment-history tx-id {
@@ -186,6 +257,38 @@
   )
 )
 
+(define-public (set-daily-limit (limit uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set daily-limit limit)
+    (ok limit)
+  )
+)
+
+(define-public (set-max-transaction-size (size uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set max-transaction-size size)
+    (ok size)
+  )
+)
+
+(define-public (set-recipient-limit (recipient principal) (limit uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set recipient-limits recipient limit)
+    (ok limit)
+  )
+)
+
+(define-public (remove-recipient-limit (recipient principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-delete recipient-limits recipient)
+    (ok true)
+  )
+)
+
 (define-public (distribute-to-recipient (recipient principal))
   (begin
     (asserts! (is-some (map-get? recipients recipient)) err-recipient-not-found)
@@ -196,8 +299,10 @@
       (share (calculate-share contract-balance percentage))
     )
       (asserts! (> share u0) err-insufficient-funds)
+      (try! (validate-payment-limits recipient share))
       (try! (as-contract (stx-transfer? share tx-sender recipient)))
       (var-set total-distributed (+ (var-get total-distributed) share))
+      (record-spending share)
       (record-payment recipient share "direct")
       (ok share)
     )
@@ -266,13 +371,17 @@
         (share (calculate-share contract-balance percentage))
       )
         (if (> share u0)
-          (match (as-contract (stx-transfer? share tx-sender recipient))
-            success (begin
-              (var-set total-distributed (+ (var-get total-distributed) share))
-              (record-payment recipient share "batch")
-              share
+          (match (validate-payment-limits recipient share)
+            success-limits (match (as-contract (stx-transfer? share tx-sender recipient))
+              success (begin
+                (var-set total-distributed (+ (var-get total-distributed) share))
+                (record-spending share)
+                (record-payment recipient share "batch")
+                share
+              )
+              error u0
             )
-            error u0
+            error-limits u0
           )
           u0
         )
@@ -310,8 +419,10 @@
         (asserts! (>= stacks-block-height (get next-payment schedule)) err-schedule-not-ready)
         (asserts! (<= (get amount schedule) (stx-get-balance (as-contract tx-sender))) err-insufficient-funds)
         
+        (try! (validate-payment-limits (get recipient schedule) (get amount schedule)))
         (try! (as-contract (stx-transfer? (get amount schedule) tx-sender (get recipient schedule))))
         (var-set total-distributed (+ (var-get total-distributed) (get amount schedule)))
+        (record-spending (get amount schedule))
         (record-payment (get recipient schedule) (get amount schedule) "scheduled")
         
         (map-set payment-schedules schedule-id (merge schedule {
