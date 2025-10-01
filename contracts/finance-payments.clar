@@ -14,6 +14,9 @@
 (define-constant err-recipient-limit-exceeded (err u112))
 (define-constant err-transaction-limit-exceeded (err u113))
 (define-constant err-invalid-limit (err u114))
+(define-constant err-not-eligible (err u115))
+(define-constant err-no-funds-available (err u116))
+(define-constant err-withdrawal-disabled (err u117))
 
 (define-map recipients principal uint)
 (define-data-var total-percentage uint u0)
@@ -26,6 +29,8 @@
 (define-data-var max-transaction-size uint u0)
 (define-data-var current-day-block uint u0)
 (define-data-var daily-spent uint u0)
+(define-data-var withdrawal-enabled bool true)
+(define-data-var last-balance-snapshot uint u0)
 
 (define-map payment-schedules uint {
   recipient: principal,
@@ -46,6 +51,8 @@
 })
 
 (define-map recipient-limits principal uint)
+
+(define-map recipient-withdrawals principal uint)
 
 (define-read-only (get-contract-owner)
   contract-owner
@@ -146,6 +153,30 @@
   (if (> (var-get daily-limit) u0)
     (- (var-get daily-limit) (var-get daily-spent))
     u0
+  )
+)
+
+(define-read-only (get-withdrawal-status)
+  (var-get withdrawal-enabled)
+)
+
+(define-read-only (get-total-withdrawn (recipient principal))
+  (default-to u0 (map-get? recipient-withdrawals recipient))
+)
+
+(define-read-only (get-available-withdrawal (recipient principal))
+  (let (
+    (percentage (get-recipient-percentage recipient))
+    (contract-balance (stx-get-balance (as-contract tx-sender)))
+    (total-withdrawn (get-total-withdrawn recipient))
+    (entitled-share (calculate-share contract-balance percentage))
+  )
+    (if (and (> percentage u0) (>= contract-balance total-withdrawn))
+      (let ((available (- contract-balance total-withdrawn)))
+        (calculate-share available percentage)
+      )
+      u0
+    )
   )
 )
 
@@ -285,6 +316,59 @@
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (map-delete recipient-limits recipient)
+    (ok true)
+  )
+)
+
+(define-public (toggle-withdrawals (enabled bool))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set withdrawal-enabled enabled)
+    (ok enabled)
+  )
+)
+
+(define-public (withdraw-entitlement)
+  (let (
+    (recipient tx-sender)
+    (available (get-available-withdrawal recipient))
+  )
+    (asserts! (var-get withdrawal-enabled) err-withdrawal-disabled)
+    (asserts! (is-recipient recipient) err-not-eligible)
+    (asserts! (> available u0) err-no-funds-available)
+    
+    (try! (as-contract (stx-transfer? available tx-sender recipient)))
+    (map-set recipient-withdrawals recipient 
+      (+ (get-total-withdrawn recipient) available))
+    (var-set total-distributed (+ (var-get total-distributed) available))
+    (record-payment recipient available "withdrawal")
+    (ok available)
+  )
+)
+
+(define-public (withdraw-amount (amount uint))
+  (let (
+    (recipient tx-sender)
+    (available (get-available-withdrawal recipient))
+  )
+    (asserts! (var-get withdrawal-enabled) err-withdrawal-disabled)
+    (asserts! (is-recipient recipient) err-not-eligible)
+    (asserts! (> amount u0) err-insufficient-funds)
+    (asserts! (<= amount available) err-no-funds-available)
+    
+    (try! (as-contract (stx-transfer? amount tx-sender recipient)))
+    (map-set recipient-withdrawals recipient 
+      (+ (get-total-withdrawn recipient) amount))
+    (var-set total-distributed (+ (var-get total-distributed) amount))
+    (record-payment recipient amount "withdrawal")
+    (ok amount)
+  )
+)
+
+(define-public (reset-withdrawal-tracking (recipient principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-delete recipient-withdrawals recipient)
     (ok true)
   )
 )
