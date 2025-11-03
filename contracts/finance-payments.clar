@@ -1,4 +1,64 @@
 (define-constant contract-owner tx-sender)
+(define-constant status-open u0)
+(define-constant status-paid u1)
+(define-constant status-canceled u2)
+
+(define-data-var last-request-id uint u0)
+
+(define-map payment-requests
+  { id: uint }
+  { requester: principal, payer: principal, amount: uint, status: uint }
+)
+
+(define-public (create-request (payer principal) (amount uint))
+  (if (> amount u0)
+    (let ((new-id (+ (var-get last-request-id) u1)))
+      (begin
+        (var-set last-request-id new-id)
+        (map-set payment-requests { id: new-id }
+          { requester: tx-sender, payer: payer, amount: amount, status: status-open })
+        (ok new-id)
+      )
+    )
+    (err u100)
+  )
+)
+
+(define-public (cancel-request (id uint))
+  (match (map-get? payment-requests { id: id }) req
+    (if (and (is-eq tx-sender (get requester req)) (is-eq (get status req) status-open))
+      (begin
+        (map-set payment-requests { id: id }
+          { requester: (get requester req), payer: (get payer req), amount: (get amount req), status: status-canceled })
+        (ok true)
+      )
+      (err u102)
+    )
+    (err u101)
+  )
+)
+
+(define-public (pay-request (id uint))
+  (match (map-get? payment-requests { id: id }) req
+    (if (and (is-eq tx-sender (get payer req)) (is-eq (get status req) status-open))
+      (match (stx-transfer? (get amount req) tx-sender (get requester req))
+        success
+          (begin
+            (map-set payment-requests { id: id }
+              { requester: (get requester req), payer: (get payer req), amount: (get amount req), status: status-paid })
+            (ok true)
+          )
+        err-code (err err-code)
+      )
+      (err u103)
+    )
+    (err u101)
+  )
+)
+
+(define-read-only (get-request (id uint))
+  (map-get? payment-requests { id: id })
+)
 (define-constant err-owner-only (err u100))
 (define-constant err-invalid-percentage (err u101))
 (define-constant err-insufficient-funds (err u102))
